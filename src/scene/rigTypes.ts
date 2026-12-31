@@ -101,6 +101,16 @@ export interface RoamInput {
   turnLeft: boolean;
   turnRight: boolean;
   cameraYaw: number;
+  analogX?: number;
+  analogY?: number;
+}
+
+export interface VirtualRoamInput {
+  x: number; // -1 left .. +1 right
+  y: number; // -1 back .. +1 forward
+  up: boolean;
+  down: boolean;
+  sprint: boolean;
 }
 
 export interface RoamTelemetry {

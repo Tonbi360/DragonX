@@ -148,3 +148,31 @@ test('describeGltfLoadError translates Draco compression error clearly', () => {
   const msg = describeGltfLoadError(new Error('THREE.GLTFLoader: No DRACOLoader instance provided'));
   assert.match(msg, /Draco/i);
 });
+
+test('stepRoamState supports proportional analog joystick input and clamps magnitude', () => {
+  const baseInput = {
+    forward: false,
+    backward: false,
+    left: false,
+    right: false,
+    up: false,
+    down: false,
+    sprint: false,
+    turnLeft: false,
+    turnRight: false,
+    cameraYaw: Math.PI, // looking toward +Z
+  };
+
+  let half = createInitialRoamState();
+  let full = createInitialRoamState();
+  let over = createInitialRoamState();
+  for (let i = 0; i < 20; i++) {
+    half = stepRoamState(half, { ...baseInput, analogX: 0, analogY: 0.5 }, 0.05, 1);
+    full = stepRoamState(full, { ...baseInput, analogX: 0, analogY: 1 }, 0.05, 1);
+    over = stepRoamState(over, { ...baseInput, analogX: 0, analogY: 2.5 }, 0.05, 1);
+  }
+  assert.ok(half.z > 0.5, 'half push moves forward');
+  assert.ok(full.z > half.z * 1.5, 'full push moves significantly faster than half push');
+  assert.ok(Math.abs(over.z - full.z) < 0.01, 'oversized analog input clamps to unit circle');
+});
+

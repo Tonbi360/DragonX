@@ -217,8 +217,17 @@ export function stepRoamState(
   const dt = Math.min(Math.max(dtRaw, 0), 0.1);
   const clampedMult = Math.min(Math.max(speedMultiplier, 0.25), 3);
 
-  const forwardInput = (input.forward ? 1 : 0) - (input.backward ? 1 : 0);
-  const strafeInput = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+  let forwardInput = (input.forward ? 1 : 0) - (input.backward ? 1 : 0);
+  let strafeInput = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+  if (input.analogX !== undefined || input.analogY !== undefined) {
+    forwardInput += input.analogY ?? 0;
+    strafeInput += input.analogX ?? 0;
+  }
+  const inputMag = Math.hypot(forwardInput, strafeInput);
+  if (inputMag > 1) {
+    forwardInput /= inputMag;
+    strafeInput /= inputMag;
+  }
   const verticalInput = (input.up ? 1 : 0) - (input.down ? 1 : 0);
   const yawTurnInput = (input.turnLeft ? 1 : 0) - (input.turnRight ? 1 : 0);
 
@@ -231,6 +240,7 @@ export function stepRoamState(
   const moveZ = -cosCam * forwardInput - sinCam * strafeInput;
 
   const moveLen = Math.hypot(moveX, moveZ);
+  const strength = Math.min(1, moveLen);
   const dirX = moveLen > 0.001 ? moveX / moveLen : 0;
   const dirZ = moveLen > 0.001 ? moveZ / moveLen : 0;
 
@@ -239,8 +249,8 @@ export function stepRoamState(
   const maxSpeed = baseMaxSpeed * (input.sprint ? 1.85 : 1) * clampedMult;
   const maxVertSpeed = 8.5 * (input.sprint ? 1.45 : 1) * clampedMult;
 
-  const targetVx = dirX * maxSpeed;
-  const targetVz = dirZ * maxSpeed;
+  const targetVx = dirX * maxSpeed * strength;
+  const targetVz = dirZ * maxSpeed * strength;
   const targetVy = verticalInput * maxVertSpeed;
 
   const horizDamp = moveLen > 0.001 ? 5.2 : 6.0;

@@ -1,22 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { X } from 'lucide-react';
-import { ControlDock } from './components/ControlDock';
+import { WifiOff, X } from 'lucide-react';
 import { DriveModal } from './components/DriveModal';
 import { DropOverlay } from './components/DropOverlay';
+import { InspectQuickBar } from './components/InspectQuickBar';
 import { RoamHud } from './components/RoamHud';
+import { SettingsDrawer, type SettingsTab } from './components/SettingsDrawer';
 import { TopBar } from './components/TopBar';
+import { useOnlineStatus } from './hooks/usePWAInstall';
 import { DragonEngine } from './scene/dragonEngine';
+import { fetchRepoModelBuffer, fetchRepoModelsManifest } from './scene/repoModels';
 import { validateModelFile } from './scene/rigMath';
 import type {
   AnimationState,
   AppMode,
   BoneRotationDeg,
   CameraPreset,
-  DockTab,
   RigReport,
   RoamTelemetry,
   ViewOptions,
+  VirtualRoamInput,
 } from './scene/rigTypes';
 import { clearAccessToken, googleSignIn, initAuth, logout } from './services/googleAuth';
 
@@ -26,7 +29,7 @@ const INITIAL_OPTIONS: ViewOptions = {
   wireframe: false,
   xray: false,
   showGrid: true,
-  showAxes: true,
+  showAxes: false,
   worldPreset: 'daylight',
   scaleMultiplier: 1,
   roamSpeedMultiplier: 1,
@@ -57,15 +60,20 @@ export default function App() {
   const engineRef = useRef<DragonEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const isOnline = useOnlineStatus();
 
   const [report, setReport] = useState<RigReport | null>(null);
   const [mode, setMode] = useState<AppMode>('inspect');
-  const [activeTab, setActiveTab] = useState<DockTab>('model');
-  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('models');
   const [options, setOptions] = useState<ViewOptions>(INITIAL_OPTIONS);
   const [animState, setAnimState] = useState<AnimationState>(INITIAL_ANIM);
   const [telemetry, setTelemetry] = useState<RoamTelemetry>(INITIAL_TELEMETRY);
   const [contextLost, setContextLost] = useState(false);
+
+  // Repo models state (from ./models/manifest.json)
+  const [repoModels, setRepoModels] = useState<string[]>([]);
+  const [loadingRepoModel, setLoadingRepoModel] = useState<string | null>(null);
 
   // Bone inspector state
   const [selectedBoneIndex, setSelectedBoneIndex] = useState(0);
@@ -98,63 +106,6 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Initialize Three.js DragonEngine once in isolated container
-  useEffect(() => {
-    const el = mountRef.current;
-    if (!el) return;
-
-    const engine = new DragonEngine(el, {
-      onReportChange: (nextReport) => {
-        setReport(nextReport);
-        setBoneRotations({});
-        setFlexActive(false);
-        const preferred = nextReport.bones.findIndex((b) => /head|neck|wing/i.test(b.name));
-        setSelectedBoneIndex(preferred >= 0 ? preferred : 0);
-        if (nextReport.warning) {
-          setNotice({ kind: 'warn', text: nextReport.warning });
-        }
-      },
-      onAnimStateChange: (nextAnim) => setAnimState(nextAnim),
-      onRoamTelemetry: (nextTelem) => setTelemetry(nextTelem),
-      onContextLost: (lost) => setContextLost(lost),
-    });
-
-    engineRef.current = engine;
-
-    return () => {
-      engine.dispose();
-      engineRef.current = null;
-    };
-  }, []);
-
-  // Keyboard shortcuts: H hides/shows dock, Esc exits Roam or closes Drive modal
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-
-      if (e.code === 'KeyH' && mode === 'inspect' && !driveOpen) {
-        setDockCollapsed((prev) => !prev);
-      } else if (e.code === 'Escape') {
-        if (driveOpen) {
-          setDriveOpen(false);
-        } else if (mode === 'roam') {
-          engineRef.current?.setMode('inspect');
-          setMode('inspect');
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [mode, driveOpen]);
-
-  // Update body data attribute for clear state inspection
-  useEffect(() => {
-    document.body.dataset.mode = mode;
-    document.body.dataset.verdict = report?.verdict ?? 'loading';
-    document.body.dataset.model = report?.modelName ?? '';
-  }, [mode, report]);
-
   const loadBufferIntoEngine = useCallback(
     async (
       buffer: ArrayBuffer,
@@ -183,6 +134,131 @@ export default function App() {
       }
     },
     []
+  );
+
+  // Initialize Three.js DragonEngine once in isolated container and check ./models/manifest.json
+  useEffect(() => {
+    const el = mountRef.current;
+    if (!el) return;
+    let cancelled = false;
+
+    const engine = new DragonEngine(el, {
+      onReportChange: (nextReport) => {
+        setReport(nextReport);
+        setBoneRotations({});
+        setFlexActive(false);
+        const preferred = nextReport.bones.findIndex((b) => /head|neck|wing/i.test(b.name));
+        setSelectedBoneIndex(preferred >= 0 ? preferred : 0);
+        if (nextReport.warning) {
+          setNotice({ kind: 'warn', text: nextReport.warning });
+        }
+      },
+      onAnimStateChange: (nextAnim) => setAnimState(nextAnim),
+      onRoamTelemetry: (nextTelem) => setTelemetry(nextTelem),
+      onContextLost: (lost) => setContextLost(lost),
+    });
+
+    engineRef.current = engine;
+
+    // Load optional GitHub repo models manifest (always 200, empty array by default)
+    void (async () => {
+      const manifest = await fetchRepoModelsManifest();
+      if (cancelled) return;
+      setRepoModels(manifest.models);
+
+      if (manifest.default) {
+        setLoadingRepoModel(manifest.default);
+        try {
+          const buffer = await fetchRepoModelBuffer(manifest.default);
+          if (cancelled || !engineRef.current) return;
+          const validation = validateModelFile(manifest.default, buffer.byteLength);
+          if (!validation.ok) {
+            setNotice({
+              kind: 'warn',
+              text: `Repo model "${manifest.default}" skipped: ${validation.error}`,
+            });
+            return;
+          }
+          await loadBufferIntoEngine(
+            buffer,
+            manifest.default,
+            buffer.byteLength,
+            validation.warning
+          );
+        } catch (err) {
+          if (!cancelled) {
+            setNotice({
+              kind: 'warn',
+              text:
+                err instanceof Error
+                  ? `Could not auto-load ${manifest.default}. Showing Demo Dragon.`
+                  : 'Could not auto-load repo model. Showing Demo Dragon.',
+            });
+          }
+        } finally {
+          if (!cancelled) setLoadingRepoModel(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, [loadBufferIntoEngine]);
+
+  // Keyboard shortcuts: Esc closes modal/drawer or exits Roam
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Escape') {
+        if (driveOpen) {
+          setDriveOpen(false);
+        } else if (settingsOpen) {
+          setSettingsOpen(false);
+        } else if (mode === 'roam') {
+          engineRef.current?.setMode('inspect');
+          setMode('inspect');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mode, driveOpen, settingsOpen]);
+
+  // Update body data attribute for clear state inspection
+  useEffect(() => {
+    document.body.dataset.mode = mode;
+    document.body.dataset.verdict = report?.verdict ?? 'loading';
+    document.body.dataset.model = report?.modelName ?? '';
+  }, [mode, report]);
+
+  const handleLoadRepoModel = useCallback(
+    async (fileName: string) => {
+      if (!engineRef.current) return;
+      setLoadingRepoModel(fileName);
+      try {
+        const buffer = await fetchRepoModelBuffer(fileName);
+        const validation = validateModelFile(fileName, buffer.byteLength);
+        if (!validation.ok) {
+          setNotice({ kind: 'error', text: validation.error ?? 'Invalid repo model file.' });
+          return;
+        }
+        await loadBufferIntoEngine(buffer, fileName, buffer.byteLength, validation.warning);
+        setSettingsOpen(false);
+      } catch (err) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error ? err.message : `Failed to load ${fileName}.`,
+        });
+      } finally {
+        setLoadingRepoModel(null);
+      }
+    },
+    [loadBufferIntoEngine]
   );
 
   const handleLocalFile = useCallback(
@@ -291,6 +367,15 @@ export default function App() {
     engineRef.current?.resetAllBonesPose();
   };
 
+  const handleVirtualInputChange = useCallback((input: VirtualRoamInput) => {
+    engineRef.current?.setVirtualInput(input);
+  }, []);
+
+  const openSettings = (tab?: SettingsTab) => {
+    if (tab) setSettingsTab(tab);
+    setSettingsOpen(true);
+  };
+
   // Google Drive Auth handlers
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
@@ -356,20 +441,41 @@ export default function App() {
         </div>
       )}
 
-      {/* Top HUD */}
+      {/* Clean, non-overlapping TopBar */}
       <TopBar
         report={report}
         mode={mode}
         worldPreset={options.worldPreset}
-        isDriveConnected={Boolean(user && accessToken)}
         onModeChange={handleModeChange}
-        onLoadLocalClick={() => fileInputRef.current?.click()}
-        onOpenDrive={() => setDriveOpen(true)}
+        onOpenSettings={() => openSettings('models')}
       />
+
+      {/* Static offline banner when network is unavailable */}
+      {!isOnline && (
+        <div
+          className="fixed left-1/2 z-30 -translate-x-1/2 max-w-[min(420px,92vw)]"
+          style={{ top: 'max(68px, calc(env(safe-area-inset-top) + 56px))' }}
+        >
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-amber-400/35 bg-[#261d0f] px-3 py-1.5 text-xs text-amber-100 shadow-lg"
+          >
+            <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+            <span>Offline mode — cached models and local GLB files still work.</span>
+          </div>
+        </div>
+      )}
 
       {/* Subtle inline notice banner (errors, warnings, load feedback) */}
       {notice && (
-        <div className="fixed top-16 left-1/2 z-30 -translate-x-1/2 max-w-[min(560px,92vw)]">
+        <div
+          className="fixed left-1/2 z-30 -translate-x-1/2 max-w-[min(540px,92vw)]"
+          style={{
+            top: !isOnline
+              ? 'max(110px, calc(env(safe-area-inset-top) + 98px))'
+              : 'max(68px, calc(env(safe-area-inset-top) + 56px))',
+          }}
+        >
           <div
             role="status"
             className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2 text-xs shadow-lg ${
@@ -393,45 +499,62 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom Controls: Inspect Dock OR Roam HUD */}
+      {/* Bottom Controls: Minimal Inspect QuickBar OR Touch-Friendly Roam HUD */}
       {mode === 'inspect' ? (
-        <ControlDock
-          report={report}
-          activeTab={activeTab}
-          collapsed={dockCollapsed}
-          options={options}
+        <InspectQuickBar
+          hasClips={Boolean(report && report.clips.length > 0)}
           animState={animState}
-          selectedBoneIndex={selectedBoneIndex}
-          boneRotation={currentBoneRotation}
-          flexActive={flexActive}
-          onTabChange={setActiveTab}
-          onToggleCollapse={() => setDockCollapsed((v) => !v)}
-          onOptionsChange={handleOptionsChange}
-          onCameraPreset={handleCameraPreset}
-          onSnapToGround={() => engineRef.current?.snapToGround()}
-          onResetPosition={() => engineRef.current?.resetPosition()}
-          onUseDemoDragon={() => {
-            engineRef.current?.loadDemoDragon();
-            setNotice({ kind: 'info', text: 'Restored the built-in rigged Demo Dragon.' });
-          }}
-          onSelectBone={handleSelectBone}
-          onBoneRotationChange={handleBoneRotationChange}
-          onToggleFlex={handleToggleFlex}
-          onResetBone={handleResetBone}
-          onResetAllBones={handleResetAllBones}
-          onSelectClip={(idx) => engineRef.current?.selectClip(idx)}
           onTogglePlay={() => engineRef.current?.setAnimationPlaying(!animState.isPlaying)}
-          onSetSpeed={(spd) => engineRef.current?.setAnimationSpeed(spd)}
-          onToggleLoop={() => engineRef.current?.setAnimationLoop(!animState.loop)}
-          onSeek={(t) => engineRef.current?.seekAnimation(t)}
+          onCameraPreset={handleCameraPreset}
+          onOpenSettings={() => openSettings('rig')}
         />
       ) : (
         <RoamHud
           telemetry={telemetry}
+          onVirtualInputChange={handleVirtualInputChange}
           onResetOrigin={() => engineRef.current?.resetPosition()}
           onExitRoam={() => handleModeChange('inspect')}
         />
       )}
+
+      {/* Settings & Rig Lab Drawer (bottom sheet on mobile, right panel on desktop) */}
+      <SettingsDrawer
+        open={settingsOpen}
+        activeTab={settingsTab}
+        report={report}
+        repoModels={repoModels}
+        loadingRepoModel={loadingRepoModel}
+        options={options}
+        animState={animState}
+        selectedBoneIndex={selectedBoneIndex}
+        boneRotation={currentBoneRotation}
+        flexActive={flexActive}
+        isDriveConnected={Boolean(user && accessToken)}
+        onClose={() => setSettingsOpen(false)}
+        onTabChange={setSettingsTab}
+        onLoadLocalClick={() => fileInputRef.current?.click()}
+        onOpenDrive={() => setDriveOpen(true)}
+        onLoadRepoModel={(fileName) => void handleLoadRepoModel(fileName)}
+        onUseDemoDragon={() => {
+          engineRef.current?.loadDemoDragon();
+          setNotice({ kind: 'info', text: 'Restored the built-in rigged Demo Dragon.' });
+          setSettingsOpen(false);
+        }}
+        onOptionsChange={handleOptionsChange}
+        onCameraPreset={handleCameraPreset}
+        onSnapToGround={() => engineRef.current?.snapToGround()}
+        onResetPosition={() => engineRef.current?.resetPosition()}
+        onSelectBone={handleSelectBone}
+        onBoneRotationChange={handleBoneRotationChange}
+        onToggleFlex={handleToggleFlex}
+        onResetBone={handleResetBone}
+        onResetAllBones={handleResetAllBones}
+        onSelectClip={(idx) => engineRef.current?.selectClip(idx)}
+        onTogglePlay={() => engineRef.current?.setAnimationPlaying(!animState.isPlaying)}
+        onSetSpeed={(spd) => engineRef.current?.setAnimationSpeed(spd)}
+        onToggleLoop={() => engineRef.current?.setAnimationLoop(!animState.loop)}
+        onSeek={(t) => engineRef.current?.seekAnimation(t)}
+      />
 
       {/* Drag-and-drop overlay */}
       <DropOverlay visible={isDraggingFile} />

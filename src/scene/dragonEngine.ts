@@ -27,6 +27,7 @@ import type {
   RoamState,
   RoamTelemetry,
   ViewOptions,
+  VirtualRoamInput,
   WorldPreset,
 } from './rigTypes';
 
@@ -48,7 +49,7 @@ const DEFAULT_OPTIONS: ViewOptions = {
   wireframe: false,
   xray: false,
   showGrid: true,
-  showAxes: true,
+  showAxes: false,
   worldPreset: 'daylight',
   scaleMultiplier: 1,
   roamSpeedMultiplier: 1,
@@ -143,9 +144,11 @@ export class DragonEngine {
   private roamCameraPitch = 0.24;
   private roamCameraDist = 11.5;
   private roamDragging = false;
+  private activeDragPointerId: number | null = null;
   private lastDragX = 0;
   private lastDragY = 0;
   private keys = new Set<string>();
+  private virtualInput: VirtualRoamInput = { x: 0, y: 0, up: false, down: false, sprint: false };
   private lastRoamAutoClip = -1;
 
   // Loop & timing
@@ -162,7 +165,7 @@ export class DragonEngine {
   private onKeyUpBound: (e: KeyboardEvent) => void;
   private onPointerDownBound: (e: PointerEvent) => void;
   private onPointerMoveBound: (e: PointerEvent) => void;
-  private onPointerUpBound: () => void;
+  private onPointerUpBound: (e: PointerEvent) => void;
   private onWheelBound: (e: WheelEvent) => void;
   private onContextLostBound: (e: Event) => void;
   private onContextRestoredBound: () => void;
@@ -189,6 +192,7 @@ export class DragonEngine {
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.touchAction = 'none';
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
@@ -214,6 +218,7 @@ export class DragonEngine {
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.world = createOpenWorld(this.scene, maxAniso, this.options.worldPreset);
+    this.world.setAxesVisible(this.options.showAxes);
 
     this.actorGroup = new THREE.Group();
     this.actorGroup.name = 'ActorRoot';
@@ -255,8 +260,11 @@ export class DragonEngine {
     this.onKeyUpBound = (e) => this.handleKeyUp(e);
     this.onPointerDownBound = (e) => this.handlePointerDown(e);
     this.onPointerMoveBound = (e) => this.handlePointerMove(e);
-    this.onPointerUpBound = () => {
-      this.roamDragging = false;
+    this.onPointerUpBound = (e) => {
+      if (this.activeDragPointerId === e.pointerId) {
+        this.roamDragging = false;
+        this.activeDragPointerId = null;
+      }
     };
     this.onWheelBound = (e) => this.handleWheel(e);
     this.onContextLostBound = (e) => {
@@ -458,12 +466,14 @@ export class DragonEngine {
       backward: this.keys.has('KeyS') || this.keys.has('ArrowDown'),
       left: this.keys.has('KeyA') || this.keys.has('ArrowLeft'),
       right: this.keys.has('KeyD') || this.keys.has('ArrowRight'),
-      up: this.keys.has('Space'),
-      down: this.keys.has('KeyC') || this.keys.has('ControlLeft'),
-      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+      up: this.keys.has('Space') || this.virtualInput.up,
+      down: this.keys.has('KeyC') || this.keys.has('ControlLeft') || this.virtualInput.down,
+      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.virtualInput.sprint,
       turnLeft: false,
       turnRight: false,
       cameraYaw: this.roamCameraYaw,
+      analogX: this.virtualInput.x,
+      analogY: this.virtualInput.y,
     };
 
     this.roamState = stepRoamState(
@@ -502,10 +512,13 @@ export class DragonEngine {
 
     const cosP = Math.cos(this.roamCameraPitch);
     const sinP = Math.sin(this.roamCameraPitch);
+    const portraitBoost =
+      this.camera.aspect < 1 ? Math.min(2.05, 1.05 / Math.max(this.camera.aspect, 0.48)) : 1;
+    const effectiveDist = this.roamCameraDist * portraitBoost;
     _vecB.set(
-      this.roamState.x + Math.sin(this.roamCameraYaw) * cosP * this.roamCameraDist,
-      Math.max(0.85, targetLookY + sinP * this.roamCameraDist),
-      this.roamState.z + Math.cos(this.roamCameraYaw) * cosP * this.roamCameraDist
+      this.roamState.x + Math.sin(this.roamCameraYaw) * cosP * effectiveDist,
+      Math.max(0.85, targetLookY + sinP * effectiveDist),
+      this.roamState.z + Math.cos(this.roamCameraYaw) * cosP * effectiveDist
     );
 
     const camK = 7.0;
@@ -990,12 +1003,21 @@ export class DragonEngine {
     this.renderFrame();
   }
 
+  public setVirtualInput(input: VirtualRoamInput): void {
+    this.virtualInput = input;
+  }
+
   public setCameraPreset(preset: CameraPreset, instant = false): void {
     const cx = this.roamState.x;
     const cy = this.roamState.y;
     const cz = this.roamState.z;
     const lookY = cy + Math.max(0.95, this.modelSpanRadius * 0.36);
-    const dist = Math.max(4.6, this.modelSpanRadius * 1.92) * Math.max(0.7, Math.min(2.2, this.options.scaleMultiplier * 0.85 + 0.15));
+    // Pull back on narrow portrait mobile screens so wide dragon wings never clip
+    const portraitBoost = this.camera.aspect < 1 ? Math.min(2.15, 1.08 / Math.max(this.camera.aspect, 0.42)) : 1;
+    const dist =
+      Math.max(4.6, this.modelSpanRadius * 1.92) *
+      portraitBoost *
+      Math.max(0.7, Math.min(2.2, this.options.scaleMultiplier * 0.85 + 0.15));
 
     const pos = new THREE.Vector3();
     switch (preset) {
@@ -1188,14 +1210,15 @@ export class DragonEngine {
   }
 
   private handlePointerDown(e: PointerEvent): void {
-    if (this.mode !== 'roam') return;
+    if (this.mode !== 'roam' || this.activeDragPointerId !== null) return;
     this.roamDragging = true;
+    this.activeDragPointerId = e.pointerId;
     this.lastDragX = e.clientX;
     this.lastDragY = e.clientY;
   }
 
   private handlePointerMove(e: PointerEvent): void {
-    if (this.mode !== 'roam' || !this.roamDragging) return;
+    if (this.mode !== 'roam' || !this.roamDragging || this.activeDragPointerId !== e.pointerId) return;
     const dx = e.clientX - this.lastDragX;
     const dy = e.clientY - this.lastDragY;
     this.lastDragX = e.clientX;
@@ -1206,7 +1229,7 @@ export class DragonEngine {
 
   private handleWheel(e: WheelEvent): void {
     if (this.mode !== 'roam') return;
-    this.roamCameraDist = Math.max(4, Math.min(34, this.roamCameraDist + e.deltaY * 0.01));
+    this.roamCameraDist = Math.max(4, Math.min(38, this.roamCameraDist + e.deltaY * 0.01));
   }
 
   public dispose(): void {
