@@ -61,13 +61,84 @@ const DEFAULT_OPTIONS: ViewOptions = {
 const _vecA = new THREE.Vector3();
 const _vecB = new THREE.Vector3();
 const _vecC = new THREE.Vector3();
+const _vecForward = new THREE.Vector3();
+const _vecUp = new THREE.Vector3();
+const _vecRight = new THREE.Vector3();
+const _vecPivot0 = new THREE.Vector3();
+const _vecPivotNow = new THREE.Vector3();
+const _vecTarget0 = new THREE.Vector3();
+const _vecWork = new THREE.Vector3();
 const _quatA = new THREE.Quaternion();
 const _quatB = new THREE.Quaternion();
+const _quatPivot0 = new THREE.Quaternion();
+const _quatPivotNow = new THREE.Quaternion();
+const _quatDelta = new THREE.Quaternion();
 const _eulerA = new THREE.Euler();
 const _mat4 = new THREE.Matrix4();
 const _colorDefault = new THREE.Color(0xf59e0b);
 const _colorSelected = new THREE.Color(0x22d3ee);
 const _colorDim = new THREE.Color(0x94a3b8);
+
+interface ProceduralLimb {
+  upper: THREE.Bone;
+  lower: THREE.Bone | null;
+  detachedFoot: THREE.Bone | null;
+  side: 1 | -1;
+}
+
+interface ProceduralBoneRig {
+  wingUpper: Array<{ bone: THREE.Bone; side: 1 | -1 }>;
+  wingFore: Array<{ bone: THREE.Bone; side: 1 | -1 }>;
+  wingDetachedHands: Array<{ bone: THREE.Bone; shoulder: THREE.Bone; side: 1 | -1 }>;
+  frontLegs: ProceduralLimb[];
+  backLegs: ProceduralLimb[];
+  spine: THREE.Bone[];
+  neck: THREE.Bone[];
+  jaw: THREE.Bone[];
+  tail: THREE.Bone[];
+}
+
+function createEmptyProceduralRig(): ProceduralBoneRig {
+  return {
+    wingUpper: [],
+    wingFore: [],
+    wingDetachedHands: [],
+    frontLegs: [],
+    backLegs: [],
+    spine: [],
+    neck: [],
+    jaw: [],
+    tail: [],
+  };
+}
+
+function detectBoneSide(name: string, worldX: number): 1 | -1 {
+  if (/(\.l|[_-]l|wingl|arml|handl|shoulderl|elbowl|wristl|hipl|thighl|legl|anklel|frontl|backl|footl|left)(?=[_0-9]|$)/i.test(name)) {
+    return 1;
+  }
+  if (/(\.r|[_-]r|wingr|armr|handr|shoulderr|elbowr|wristr|hipr|thighr|legr|ankler|frontr|backr|footr|right)(?=[_0-9]|$)/i.test(name)) {
+    return -1;
+  }
+  return worldX >= 0 ? 1 : -1;
+}
+
+function extractSegmentOrder(name: string): number {
+  const m = name.match(/(?:tail|neck|spine)\s*[_.-]?\s*(\d+)/i);
+  if (m) return parseInt(m[1], 10);
+  if (/pelvis|hips|root/i.test(name)) return 0;
+  if (/chest|thorax/i.test(name)) return 99;
+  if (/head|skull/i.test(name)) return 100;
+  return 50;
+}
+
+function isDescendantOf(child: THREE.Object3D, ancestor: THREE.Object3D): boolean {
+  let p: THREE.Object3D | null = child.parent;
+  while (p) {
+    if (p === ancestor) return true;
+    p = p.parent;
+  }
+  return false;
+}
 
 function detectSoftwareGl(): boolean {
   try {
@@ -115,17 +186,15 @@ export class DragonEngine {
   private flexActive = false;
   private flexElapsed = 0;
 
-  // Procedural wing/tail/neck animation cache for rigged dragons with static (0s) clips
+  // Procedural wing/limb/spine/tail/neck animation cache for rigged dragons with static (0s) clips
   private proceduralPhase = 0;
+  private walkPhase = 0;
+  private breathPhase = 0;
+  private smoothedFlapAmp = 0;
+  private proceduralHeaveY = 0;
   private staticPoseBaseQuats: Map<string, THREE.Quaternion> = new Map();
   private staticPoseBasePositions: Map<string, THREE.Vector3> = new Map();
-  private proceduralBones: {
-    wingUpper: Array<{ bone: THREE.Bone; side: 1 | -1 }>;
-    wingFore: Array<{ bone: THREE.Bone; side: 1 | -1 }>;
-    wingDetachedHands: Array<{ bone: THREE.Bone; shoulder: THREE.Bone; side: 1 | -1 }>;
-    tail: THREE.Bone[];
-    neck: THREE.Bone[];
-  } = { wingUpper: [], wingFore: [], wingDetachedHands: [], tail: [], neck: [] };
+  private proceduralBones: ProceduralBoneRig = createEmptyProceduralRig();
 
   private mixer: THREE.AnimationMixer | null = null;
   private clips: THREE.AnimationClip[] = [];
@@ -369,6 +438,9 @@ export class DragonEngine {
     // Bring rigged dragons with single-frame static (0.00s) clips to life procedurally
     if (isStaticClip && (this.mode === 'roam' || this.animState.isPlaying)) {
       this.applyProceduralDragonMotion(dt);
+    } else if (Math.abs(this.proceduralHeaveY) > 0.001) {
+      this.proceduralHeaveY = dampValue(this.proceduralHeaveY, 0, 8, dt);
+      this.modelFacingGroup.position.y = this.proceduralHeaveY;
     }
 
     // Apply live bone rotation offsets and optional Flex Test oscillation
@@ -425,13 +497,26 @@ export class DragonEngine {
   }
 
   private applyProceduralDragonMotion(dt: number): void {
-    const { wingUpper, wingFore, wingDetachedHands, tail, neck } = this.proceduralBones;
+    const {
+      wingUpper,
+      wingFore,
+      wingDetachedHands,
+      frontLegs,
+      backLegs,
+      spine,
+      neck,
+      jaw,
+      tail,
+    } = this.proceduralBones;
     if (
       wingUpper.length === 0 &&
       wingFore.length === 0 &&
       wingDetachedHands.length === 0 &&
-      tail.length === 0 &&
-      neck.length === 0
+      frontLegs.length === 0 &&
+      backLegs.length === 0 &&
+      spine.length === 0 &&
+      neck.length === 0 &&
+      tail.length === 0
     ) {
       return;
     }
@@ -445,64 +530,305 @@ export class DragonEngine {
       if (p) bone.position.copy(p);
     }
 
-    const activeName = this.clipInfos[this.animState.activeClipIndex]?.name ?? '';
-    const isFlyingState =
-      this.roamState.isAirborne ||
-      (this.mode === 'roam' && this.roamState.isMoving) ||
-      /fly|flap|glide|soar|air/i.test(activeName);
-
-    const speedBoost = Math.min(2.4, this.roamState.speed * 0.14);
-    const rate = isFlyingState ? 4.4 + speedBoost : 1.5;
-    this.proceduralPhase += dt * rate * Math.max(0.25, this.animState.speed);
-
     this.actorGroup.updateMatrixWorld(true);
-    const worldForward = _vecA.set(0, 0, 1).applyQuaternion(this.actorGroup.quaternion).normalize().clone();
-    const worldUp = _vecB.set(0, 1, 0).applyQuaternion(this.actorGroup.quaternion).normalize().clone();
-    const worldRight = _vecC.set(1, 0, 0).applyQuaternion(this.actorGroup.quaternion).normalize().clone();
+    _vecForward.set(0, 0, 1).applyQuaternion(this.actorGroup.quaternion).normalize();
+    _vecUp.set(0, 1, 0).applyQuaternion(this.actorGroup.quaternion).normalize();
+    _vecRight.set(1, 0, 0).applyQuaternion(this.actorGroup.quaternion).normalize();
+
+    const activeName = this.clipInfos[this.animState.activeClipIndex]?.name ?? '';
+    const isAirborneClip = /fly|flap|glide|soar|air/i.test(activeName);
+    const isFlyingState = this.roamState.isAirborne || (this.mode !== 'roam' && isAirborneClip);
+    const horizSpeed = this.mode === 'roam' ? Math.hypot(this.roamState.vx, this.roamState.vz) : 0;
+    const isWalkingState = !isFlyingState && this.mode === 'roam' && horizSpeed > 0.28;
+    const animSpeed = Math.max(0.25, this.animState.speed);
+
+    // Independent slow breathing rhythm (never locked to wingbeat metronome)
+    this.breathPhase += dt * (isFlyingState ? 2.6 : isWalkingState ? 2.2 : 1.55) * animSpeed;
+    const breathWave = Math.sin(this.breathPhase);
+
+    // Capture rest world poses of wing shoulders & detached IK hands BEFORE rotating spine/chest
+    const wingSnapshot: Array<{
+      pivot0: THREE.Vector3;
+      quat0: THREE.Quaternion;
+      hand0: THREE.Vector3;
+    }> = [];
+    for (let i = 0; i < wingDetachedHands.length; i++) {
+      const dh = wingDetachedHands[i];
+      wingSnapshot.push({
+        pivot0: dh.shoulder.getWorldPosition(new THREE.Vector3()),
+        quat0: dh.shoulder.getWorldQuaternion(new THREE.Quaternion()),
+        hand0: dh.bone.getWorldPosition(new THREE.Vector3()),
+      });
+    }
+
+    // Capture rest world poses of detached IK feet BEFORE rotating spine/legs
+    const captureLegSnap = (legs: ProceduralLimb[]) =>
+      legs.map((leg) => ({
+        pivot0: leg.upper.getWorldPosition(new THREE.Vector3()),
+        foot0: leg.detachedFoot ? leg.detachedFoot.getWorldPosition(new THREE.Vector3()) : null,
+      }));
+    const frontLegSnap = captureLegSnap(frontLegs);
+    const backLegSnap = captureLegSnap(backLegs);
+
+    // Turn look-ahead (negative roll corresponds to left turn -> positive yaw around worldUp)
+    const turnLook = this.mode === 'roam' ? THREE.MathUtils.clamp(-this.roamState.roll * 1.15, -0.55, 0.55) : 0;
+    const vy = this.mode === 'roam' ? this.roamState.vy : 0;
+
+    let targetHeaveY = 0;
 
     if (isFlyingState) {
-      const upperAngle = Math.sin(this.proceduralPhase) * 0.44;
-      const foreAngle = Math.sin(this.proceduralPhase - 0.55) * 0.12;
+      // Dynamic flight regime: climb (strong deep beat), cruise (steady), dive/descend (graceful glide)
+      const isClimbing = vy > 0.55;
+      const isGliding = vy < -0.55;
+      const targetAmp = isGliding ? 0.08 : isClimbing ? 0.56 : 0.44;
+      const targetRate = isGliding ? 2.4 : isClimbing ? 5.3 : 4.2 + Math.min(1.6, this.roamState.speed * 0.08);
+      const dihedralBias = isGliding ? 0.26 : isClimbing ? -0.04 : 0.02;
 
-      // Move detached IK wing_hand bones rigidly around their matching shoulder pivot first
-      for (const dh of wingDetachedHands) {
-        if (!dh.bone.parent) continue;
-        const pivotWorld = new THREE.Vector3();
-        dh.shoulder.getWorldPosition(pivotWorld);
-        const handWorld = new THREE.Vector3();
-        dh.bone.getWorldPosition(handWorld);
-        const worldDelta = new THREE.Quaternion().setFromAxisAngle(worldForward, dh.side * upperAngle);
-        handWorld.sub(pivotWorld).applyQuaternion(worldDelta).add(pivotWorld);
-        dh.bone.parent.worldToLocal(handWorld);
-        dh.bone.position.copy(handWorld);
-        this.rotateBoneAroundWorldAxis(dh.bone, worldForward, dh.side * upperAngle);
+      this.smoothedFlapAmp = dampValue(this.smoothedFlapAmp, targetAmp, 4.5, dt);
+      this.proceduralPhase += dt * targetRate * animSpeed;
+
+      // Asymmetric power stroke: faster, harder downstroke + slower graceful upstroke recovery
+      const p = this.proceduralPhase;
+      const rawBeat = Math.sin(p) + 0.24 * Math.sin(2 * p - 0.65);
+      const wingAngle = rawBeat * this.smoothedFlapAmp + dihedralBias;
+      const foreWhip = Math.sin(p - 0.72) * (this.smoothedFlapAmp * 0.34);
+
+      // Weighty body heave & pitch counter-synced to the downstroke
+      const flapRatio = this.smoothedFlapAmp / 0.44;
+      targetHeaveY = -Math.sin(p - 0.45) * 0.17 * flapRatio;
+
+      // Spine breathing & power-stroke flex
+      if (spine.length > 0) {
+        const chestFlex = (Math.sin(p - 0.25) * 0.048 * flapRatio + breathWave * 0.016) / Math.max(1, spine.length * 0.5);
+        for (let i = 0; i < spine.length; i++) {
+          this.rotateBoneAroundWorldAxis(spine[i], _vecRight, chestFlex * (0.4 + 0.6 * (i / Math.max(1, spine.length - 1))));
+          this.rotateBoneAroundWorldAxis(spine[i], _vecUp, turnLook * 0.045);
+        }
+        this.actorGroup.updateMatrixWorld(true);
       }
 
+      // Upper wings (symmetric flap around worldForward)
       for (const w of wingUpper) {
-        this.rotateBoneAroundWorldAxis(w.bone, worldForward, w.side * upperAngle);
+        this.rotateBoneAroundWorldAxis(w.bone, _vecForward, w.side * wingAngle);
       }
+
+      // Secondary forearm whip when the hand is properly parented inside the wing chain
       if (wingDetachedHands.length === 0) {
-        // Only apply secondary forearm whip when the wing hand is properly parented inside the chain
         this.actorGroup.updateMatrixWorld(true);
         for (const w of wingFore) {
-          this.rotateBoneAroundWorldAxis(w.bone, worldForward, w.side * foreAngle);
+          this.rotateBoneAroundWorldAxis(w.bone, _vecForward, w.side * foreWhip);
+        }
+      }
+
+      // Head & neck look into turns, pitch slightly with climb/dive, counteract wing heave
+      if (neck.length > 0) {
+        const nCount = Math.max(1, neck.length);
+        const climbTilt = THREE.MathUtils.clamp(-vy * 0.032, -0.14, 0.12);
+        for (let i = 0; i < neck.length; i++) {
+          const t = (i + 1) / nCount;
+          const bob = Math.sin(p - 0.55 - i * 0.28) * (0.045 * flapRatio) / nCount;
+          const idleDrift = Math.sin(this.breathPhase * 0.61 + i * 0.4) * 0.02 / nCount;
+          this.rotateBoneAroundWorldAxis(neck[i], _vecRight, bob + (climbTilt / nCount));
+          this.rotateBoneAroundWorldAxis(neck[i], _vecUp, (turnLook * (0.45 + 0.55 * t)) / nCount + idleDrift);
+        }
+      }
+
+      // Subtle living jaw movement during flight
+      if (jaw.length > 0) {
+        const jawOpen = Math.max(0, Math.sin(this.breathPhase * 0.72 - 0.5)) * 0.055;
+        for (const j of jaw) {
+          this.rotateBoneAroundWorldAxis(j, _vecRight, jawOpen);
+        }
+      }
+
+      // Living 15-segment whip tail: progressive traveling wave + rudder bend opposite the turn
+      if (tail.length > 0) {
+        const denom = Math.max(1, tail.length - 1);
+        for (let i = 0; i < tail.length; i++) {
+          const t = i / denom;
+          const waveAmp = (0.011 + t * t * 0.055) * (0.65 + 0.35 * flapRatio);
+          const yawWave = Math.sin(p * 0.88 - i * 0.42) * waveAmp;
+          const pitchWave = Math.cos(p * 0.88 - i * 0.42) * waveAmp * 0.45;
+          const rudder = (-turnLook * (0.08 + t * 0.14)) / Math.max(3, tail.length * 0.35);
+          this.rotateBoneAroundWorldAxis(tail[i], _vecUp, yawWave + rudder);
+          this.rotateBoneAroundWorldAxis(tail[i], _vecRight, pitchWave);
+        }
+      }
+    } else if (isWalkingState) {
+      // Grounded quadruped diagonal gait (FL+BR alternate with FR+BL)
+      this.smoothedFlapAmp = dampValue(this.smoothedFlapAmp, 0, 5.5, dt);
+      const strideStrength = THREE.MathUtils.clamp(horizSpeed / 6.0, 0.25, 1.0);
+      this.walkPhase += dt * Math.max(2.2, horizSpeed * 1.18) * animSpeed;
+      const wp = this.walkPhase;
+
+      // Double-frequency body weight bob (>= 0 so feet never sink below ground!)
+      targetHeaveY = Math.abs(Math.sin(wp)) * 0.048 * strideStrength;
+
+      // Spine lateral sway, subtle roll & breathing
+      if (spine.length > 0) {
+        for (let i = 0; i < spine.length; i++) {
+          const t = i / Math.max(1, spine.length - 1);
+          const lateral = Math.sin(wp) * 0.022 * strideStrength * (0.5 + 0.5 * t);
+          const rollSway = Math.cos(wp) * 0.024 * strideStrength;
+          const breathPitch = breathWave * 0.014;
+          this.rotateBoneAroundWorldAxis(spine[i], _vecUp, lateral + turnLook * 0.04);
+          this.rotateBoneAroundWorldAxis(spine[i], _vecForward, rollSway);
+          this.rotateBoneAroundWorldAxis(spine[i], _vecRight, breathPitch);
+        }
+        this.actorGroup.updateMatrixWorld(true);
+      }
+
+      // Subtle folded-wing jostle reacting to each heavy footstep
+      const wingJostle = Math.sin(wp * 2.0 - 0.5) * 0.038 * strideStrength + breathWave * 0.016;
+      for (const w of wingUpper) {
+        this.rotateBoneAroundWorldAxis(w.bone, _vecForward, w.side * wingJostle);
+      }
+
+      // Animate diagonal leg pairs (FL+BR = wp, FR+BL = wp + PI)
+      const applyWalkLegs = (
+        legs: ProceduralLimb[],
+        snaps: Array<{ pivot0: THREE.Vector3; foot0: THREE.Vector3 | null }>,
+        isFront: boolean
+      ) => {
+        for (let i = 0; i < legs.length; i++) {
+          const leg = legs[i];
+          const phaseOffset = isFront
+            ? (leg.side === 1 ? 0 : Math.PI)
+            : (leg.side === 1 ? Math.PI : 0);
+          const legPhase = wp + phaseOffset;
+          const swing = Math.sin(legPhase) * (isFront ? 0.30 : 0.28) * strideStrength;
+          // Forward swing occurs where d(swing)/dt = cos(legPhase) > 0; stance stays flat at 0
+          const isSwing = Math.max(0, Math.cos(legPhase));
+          const kneeBend = isSwing * (isFront ? 0.26 : 0.24) * strideStrength;
+
+          // Negative angle around +X (worldRight) swings a downward leg forward (+Z)
+          this.rotateBoneAroundWorldAxis(leg.upper, _vecRight, -swing);
+          if (leg.lower) {
+            this.rotateBoneAroundWorldAxis(leg.lower, _vecRight, kneeBend);
+          }
+
+          // Keep detached IK foot in sync with upper leg swing & lift off ground during swing
+          if (leg.detachedFoot && leg.detachedFoot.parent && snaps[i]?.foot0) {
+            const snap = snaps[i];
+            const legHeight = Math.max(0.25, Math.abs(snap.pivot0.y - snap.foot0!.y));
+            const forwardOffset = Math.sin(swing) * legHeight * 0.92;
+            const liftOffset = isSwing * legHeight * 0.24 * strideStrength;
+            _vecWork.copy(snap.foot0!);
+            _vecWork.addScaledVector(_vecForward, forwardOffset);
+            _vecWork.addScaledVector(_vecUp, liftOffset);
+            // Keep world Y >= baseline foot Y so foot never sinks through the floor
+            if (_vecWork.y < snap.foot0!.y) {
+              _vecWork.y = snap.foot0!.y;
+            }
+            leg.detachedFoot.parent.worldToLocal(_vecWork);
+            leg.detachedFoot.position.copy(_vecWork);
+            this.rotateBoneAroundWorldAxis(leg.detachedFoot, _vecRight, isSwing * 0.16 * strideStrength);
+          }
+        }
+      };
+
+      applyWalkLegs(frontLegs, frontLegSnap, true);
+      applyWalkLegs(backLegs, backLegSnap, false);
+
+      // Head counterbalance stride bob + look into turn
+      if (neck.length > 0) {
+        const nCount = Math.max(1, neck.length);
+        for (let i = 0; i < neck.length; i++) {
+          const t = (i + 1) / nCount;
+          const bob = Math.sin(wp * 2.0 - 0.65 - i * 0.22) * (0.05 * strideStrength) / nCount;
+          this.rotateBoneAroundWorldAxis(neck[i], _vecRight, bob);
+          this.rotateBoneAroundWorldAxis(neck[i], _vecUp, (turnLook * (0.35 + 0.65 * t)) / nCount);
+        }
+      }
+
+      // Grounded tail counterbalance wave (mostly horizontal yaw so tip sweeps above ground)
+      if (tail.length > 0) {
+        const denom = Math.max(1, tail.length - 1);
+        for (let i = 0; i < tail.length; i++) {
+          const t = i / denom;
+          const amp = (0.014 + t * 0.044) * (0.6 + 0.4 * strideStrength);
+          const sway = Math.sin(wp - 0.4 - i * 0.36) * amp;
+          this.rotateBoneAroundWorldAxis(tail[i], _vecUp, sway);
+        }
+      }
+    } else {
+      // Grounded living idle: feet planted solid on y = 0, slow heavy breathing, lazy tail & head drift
+      this.smoothedFlapAmp = dampValue(this.smoothedFlapAmp, 0, 5.0, dt);
+      this.proceduralPhase += dt * 1.45 * animSpeed;
+      targetHeaveY = 0;
+
+      if (spine.length > 0) {
+        for (let i = 0; i < spine.length; i++) {
+          const weight = 0.35 + 0.65 * (i / Math.max(1, spine.length - 1));
+          this.rotateBoneAroundWorldAxis(spine[i], _vecRight, breathWave * 0.022 * weight);
+        }
+      }
+
+      // Subtle breathing settle on folded wings
+      const wingBreath = breathWave * 0.022;
+      for (const w of wingUpper) {
+        this.rotateBoneAroundWorldAxis(w.bone, _vecForward, w.side * wingBreath);
+      }
+
+      // Organic head/neck drift using two non-harmonic frequencies so it never looks robotic
+      if (neck.length > 0) {
+        const nCount = Math.max(1, neck.length);
+        const yawDrift = Math.sin(this.breathPhase * 0.41) * 0.11 + Math.sin(this.breathPhase * 0.27) * 0.05;
+        const pitchDrift = breathWave * 0.045 + Math.cos(this.breathPhase * 0.33) * 0.028;
+        for (let i = 0; i < neck.length; i++) {
+          this.rotateBoneAroundWorldAxis(neck[i], _vecUp, yawDrift / nCount);
+          this.rotateBoneAroundWorldAxis(neck[i], _vecRight, pitchDrift / nCount);
+        }
+      }
+
+      if (jaw.length > 0) {
+        const jawPart = Math.max(0, Math.sin(this.breathPhase * 0.55 - 0.8)) * 0.05;
+        for (const j of jaw) {
+          this.rotateBoneAroundWorldAxis(j, _vecRight, jawPart);
+        }
+      }
+
+      // Lazy tail sweep (horizontal yaw so it stays clear of the ground plane)
+      if (tail.length > 0) {
+        const denom = Math.max(1, tail.length - 1);
+        for (let i = 0; i < tail.length; i++) {
+          const t = i / denom;
+          const sway = Math.sin(this.breathPhase * 0.78 - i * 0.44) * (0.006 + t * t * 0.036);
+          this.rotateBoneAroundWorldAxis(tail[i], _vecUp, sway);
         }
       }
     }
 
-    // Gentle progressive tail sway scaled by bone count so multi-segment tails stay natural
-    const tailAmp = tail.length > 0 ? (isFlyingState ? 0.24 : 0.16) / Math.max(3, tail.length) : 0;
-    for (let i = 0; i < tail.length; i++) {
-      const sway = Math.sin(this.proceduralPhase * 0.85 - i * 0.45) * tailAmp;
-      this.rotateBoneAroundWorldAxis(tail[i], worldUp, sway);
+    // Rigidly re-anchor detached IK wing_hand bones to their shoulder's exact post-spine + flap world transform
+    if (wingDetachedHands.length > 0) {
+      this.actorGroup.updateMatrixWorld(true);
+      for (let i = 0; i < wingDetachedHands.length; i++) {
+        const dh = wingDetachedHands[i];
+        const snap = wingSnapshot[i];
+        if (!dh.bone.parent || !snap) continue;
+        dh.shoulder.getWorldPosition(_vecPivotNow);
+        dh.shoulder.getWorldQuaternion(_quatPivotNow);
+        _quatPivot0.copy(snap.quat0).invert();
+        _quatDelta.multiplyQuaternions(_quatPivotNow, _quatPivot0);
+
+        _vecTarget0.copy(snap.hand0).sub(snap.pivot0).applyQuaternion(_quatDelta).add(_vecPivotNow);
+        dh.bone.parent.worldToLocal(_vecTarget0);
+        dh.bone.position.copy(_vecTarget0);
+
+        // Apply same world rotation delta to the hand's local quaternion
+        dh.bone.parent.getWorldQuaternion(_quatA).invert();
+        dh.bone.getWorldQuaternion(_quatPivot0);
+        _quatPivotNow.multiplyQuaternions(_quatDelta, _quatPivot0);
+        dh.bone.quaternion.multiplyQuaternions(_quatA, _quatPivotNow);
+      }
     }
 
-    // Subtle neck breathing bob
-    const neckAmp = neck.length > 0 ? (isFlyingState ? 0.1 : 0.08) / Math.max(2, neck.length) : 0;
-    for (let i = 0; i < neck.length; i++) {
-      const bob = Math.sin(this.proceduralPhase - 0.3 - i * 0.25) * neckAmp;
-      this.rotateBoneAroundWorldAxis(neck[i], worldRight, bob);
+    // Smoothly apply body heave (always >= 0 on the ground so the dragon never sinks into the grid)
+    this.proceduralHeaveY = dampValue(this.proceduralHeaveY, targetHeaveY, 7.5, dt);
+    if (!isFlyingState && this.proceduralHeaveY < 0) {
+      this.proceduralHeaveY = 0;
     }
+    this.modelFacingGroup.position.y = this.proceduralHeaveY;
   }
 
   private renderFrame(): void {
@@ -607,7 +933,11 @@ export class DragonEngine {
         : this.roamState.isMoving
           ? 'move'
           : 'idle';
-      const match = matchAnimationClipIndex(this.clipInfos, intent);
+      let match = matchAnimationClipIndex(this.clipInfos, intent);
+      // When grounded with no dedicated walk clip, return to standing idle pose so procedural walk stays upright
+      if (match < 0 && !this.roamState.isAirborne) {
+        match = matchAnimationClipIndex(this.clipInfos, 'idle');
+      }
       if (match >= 0 && match !== this.lastRoamAutoClip) {
         this.lastRoamAutoClip = match;
         this.playClipInternal(match, true);
@@ -717,12 +1047,17 @@ export class DragonEngine {
     this.boneRestQuats.clear();
     this.staticPoseBaseQuats.clear();
     this.staticPoseBasePositions.clear();
-    this.proceduralBones = { wingUpper: [], wingFore: [], wingDetachedHands: [], tail: [], neck: [] };
+    this.proceduralBones = createEmptyProceduralRig();
     this.proceduralPhase = 0;
+    this.walkPhase = 0;
+    this.breathPhase = 0;
+    this.smoothedFlapAmp = 0;
+    this.proceduralHeaveY = 0;
 
     // Reset transforms so the next model's rawBox is always measured in true unscaled units
     this.modelPivot.scale.setScalar(1);
     this.modelPivot.position.set(0, 0, 0);
+    this.modelFacingGroup.position.set(0, 0, 0);
     this.modelFacingGroup.rotation.set(0, 0, 0);
     this.actorGroup.position.set(0, 0, 0);
     this.actorGroup.rotation.set(0, 0, 0);
@@ -871,25 +1206,30 @@ export class DragonEngine {
     this.modelSpanRadius = Math.max(1.5, Math.max(fittedSize.x * 0.62, fittedSize.z * 0.55));
     this.roamCameraDist = Math.max(9.5, this.modelSpanRadius * 3.15);
 
-    // Classify procedural wing/tail/neck bones (used automatically when clips are static 0s poses)
+    // Classify procedural bones for wings, quadruped legs, spine, neck, jaw, and tail (used when clips are static 0s poses)
     const wingUpper: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
     const wingFore: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
     const candidateHands: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
-    const tail: THREE.Bone[] = [];
+    const frontUppers: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const frontLowers: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const frontFeet: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const backUppers: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const backLowers: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const backFeet: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const spine: THREE.Bone[] = [];
     const neck: THREE.Bone[] = [];
+    const jaw: THREE.Bone[] = [];
+    const tail: THREE.Bone[] = [];
+
     for (const b of bones) {
       const name = b.name || '';
-      if (/end|tip|finger|thumb|claw|membrane|web|pole|ik|target|ctrl/i.test(name)) continue;
+      if (/end|tip|finger|thumb|pinky|middle|pointer|claw|toe|membrane|web|pole|ik|target|ctrl|eye|lid|tongue/i.test(name)) {
+        continue;
+      }
+      b.getWorldPosition(_vecA);
+      const side = detectBoneSide(name, _vecA.x);
+
       if (/wing/i.test(name)) {
-        b.getWorldPosition(_vecA);
-        let side: 1 | -1;
-        if (/(\.l|[_-]l|wingl|arml|handl|shoulderl|elbowl|wristl|left)(?=[_0-9]|$)/i.test(name)) {
-          side = 1;
-        } else if (/(\.r|[_-]r|wingr|armr|handr|shoulderr|elbowr|wristr|right)(?=[_0-9]|$)/i.test(name)) {
-          side = -1;
-        } else {
-          side = _vecA.x >= 0 ? 1 : -1;
-        }
         if (/upper|shoulder|humerus/i.test(name) || (/wing.*arm/i.test(name) && !/fore/i.test(name))) {
           wingUpper.push({ bone: b, side });
         } else if (/hand/i.test(name)) {
@@ -897,34 +1237,68 @@ export class DragonEngine {
         } else if (/fore|elbow|wrist/i.test(name)) {
           wingFore.push({ bone: b, side });
         }
+      } else if (/foot[_-]?front|front[_-]?foot/i.test(name)) {
+        frontFeet.push({ bone: b, side });
+      } else if (/foot[_-]?back|back[_-]?foot|rear[_-]?foot|hind[_-]?foot/i.test(name)) {
+        backFeet.push({ bone: b, side });
+      } else if (/upperarm|frontleg|front_leg/i.test(name)) {
+        frontUppers.push({ bone: b, side });
+      } else if (/forearm/i.test(name)) {
+        frontLowers.push({ bone: b, side });
+      } else if (/thigh|femur|backleg|rearleg|hindleg/i.test(name)) {
+        backUppers.push({ bone: b, side });
+      } else if (/lowerleg|shin|calf|tibia/i.test(name)) {
+        backLowers.push({ bone: b, side });
       } else if (/^tail\d*|[_.-]tail\d*/i.test(name)) {
         tail.push(b);
+      } else if (/^(jaw|mandible)|[_.-](jaw|mandible)/i.test(name)) {
+        jaw.push(b);
       } else if (/^(neck|head)\d*|[_.-](neck|head)\d*/i.test(name)) {
         neck.push(b);
+      } else if (/^(pelvis|spine|chest|torso|thorax)\d*|[_.-](pelvis|spine|chest|torso|thorax)\d*/i.test(name)) {
+        spine.push(b);
       }
     }
+
+    spine.sort((a, b) => extractSegmentOrder(a.name) - extractSegmentOrder(b.name));
+    neck.sort((a, b) => extractSegmentOrder(a.name) - extractSegmentOrder(b.name));
+    tail.sort((a, b) => extractSegmentOrder(a.name) - extractSegmentOrder(b.name));
 
     // Detect detached IK wing_hand bones that are NOT descendants of their same-side wing_upperArm
     const wingDetachedHands: Array<{ bone: THREE.Bone; shoulder: THREE.Bone; side: 1 | -1 }> = [];
     for (const ch of candidateHands) {
       const shoulder = wingUpper.find((u) => u.side === ch.side)?.bone;
       if (!shoulder) continue;
-      let p: THREE.Object3D | null = ch.bone.parent;
-      let insideShoulder = false;
-      while (p) {
-        if (p === shoulder) {
-          insideShoulder = true;
-          break;
-        }
-        p = p.parent;
-      }
-      if (!insideShoulder) {
+      if (!isDescendantOf(ch.bone, shoulder)) {
         wingDetachedHands.push({ bone: ch.bone, shoulder, side: ch.side });
       } else {
         wingFore.push(ch);
       }
     }
-    this.proceduralBones = { wingUpper, wingFore, wingDetachedHands, tail, neck };
+
+    const pairLimbs = (
+      uppers: Array<{ bone: THREE.Bone; side: 1 | -1 }>,
+      lowers: Array<{ bone: THREE.Bone; side: 1 | -1 }>,
+      feet: Array<{ bone: THREE.Bone; side: 1 | -1 }>
+    ): ProceduralLimb[] =>
+      uppers.map((u) => {
+        const lower = lowers.find((l) => l.side === u.side)?.bone ?? null;
+        const foot = feet.find((f) => f.side === u.side)?.bone ?? null;
+        const detachedFoot = foot && !isDescendantOf(foot, u.bone) ? foot : null;
+        return { upper: u.bone, lower, detachedFoot, side: u.side };
+      });
+
+    this.proceduralBones = {
+      wingUpper,
+      wingFore,
+      wingDetachedHands,
+      frontLegs: pairLimbs(frontUppers, frontLowers, frontFeet),
+      backLegs: pairLimbs(backUppers, backLowers, backFeet),
+      spine,
+      neck,
+      jaw,
+      tail,
+    };
 
     // Setup SkeletonHelper & InstancedMesh joint markers when bones exist
     if (bones.length > 0) {

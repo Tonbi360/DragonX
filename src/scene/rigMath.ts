@@ -388,12 +388,6 @@ export function matchAnimationClipIndex(
     if (moveMatch) return moveMatch.index;
   }
 
-  if (intent === 'move') {
-    // Winged dragons often only ship with flying clips (no walk clip)
-    const flyMatch = clips.find((c) => /fly|flap|glide|soar/i.test(c.name));
-    if (flyMatch) return flyMatch.index;
-  }
-
   return -1;
 }
 

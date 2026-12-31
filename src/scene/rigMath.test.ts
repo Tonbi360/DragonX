@@ -211,7 +211,7 @@ test('detectModelForwardYawDeg aligns -Z, +X, and -X dragons to +Z forward', () 
   assert.equal(detectModelForwardYawDeg([{ name: 'Bone_0', x: 0, z: 0 }]), 0);
 });
 
-test('matchAnimationClipIndex picks passive idle and falls back to flying for winged dragons', () => {
+test('matchAnimationClipIndex picks passive idle, fly when airborne, and keeps ground pose when no walk clip exists', () => {
   const clips = [
     { index: 0, name: 'BlackDragon_skeleton|bd_airThreaten', duration: 2, trackCount: 20 },
     { index: 1, name: 'BlackDragon_skeleton|bd_flying', duration: 1.5, trackCount: 20 },
@@ -220,7 +220,7 @@ test('matchAnimationClipIndex picks passive idle and falls back to flying for wi
   ];
   assert.equal(matchAnimationClipIndex(clips, 'idle'), 2);
   assert.equal(matchAnimationClipIndex(clips, 'fly'), 1);
-  assert.equal(matchAnimationClipIndex(clips, 'move'), 1);
+  assert.equal(matchAnimationClipIndex(clips, 'move'), -1);
 });
 
 
