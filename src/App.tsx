@@ -33,6 +33,7 @@ const INITIAL_OPTIONS: ViewOptions = {
   worldPreset: 'daylight',
   scaleMultiplier: 1,
   roamSpeedMultiplier: 1,
+  modelFacingYawDeg: 0,
 };
 
 const INITIAL_ANIM: AnimationState = {
@@ -145,6 +146,10 @@ export default function App() {
     const engine = new DragonEngine(el, {
       onReportChange: (nextReport) => {
         setReport(nextReport);
+        setOptions((prev) => ({
+          ...prev,
+          modelFacingYawDeg: nextReport.autoFacingYawDeg,
+        }));
         setBoneRotations({});
         setFlexActive(false);
         const preferred = nextReport.bones.findIndex((b) => /head|neck|wing/i.test(b.name));
@@ -235,6 +240,13 @@ export default function App() {
     document.body.dataset.verdict = report?.verdict ?? 'loading';
     document.body.dataset.model = report?.modelName ?? '';
   }, [mode, report]);
+
+  // Auto-dismiss transient info notices so they never cover the viewport or telemetry
+  useEffect(() => {
+    if (!notice || notice.kind !== 'info') return;
+    const timer = window.setTimeout(() => setNotice(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const handleLoadRepoModel = useCallback(
     async (fileName: string) => {
@@ -466,15 +478,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle inline notice banner (errors, warnings, load feedback) */}
+      {/* Subtle inline notice banner (errors, warnings, transient load feedback) */}
       {notice && (
         <div
-          className="fixed left-1/2 z-30 -translate-x-1/2 max-w-[min(540px,92vw)]"
-          style={{
-            top: !isOnline
-              ? 'max(110px, calc(env(safe-area-inset-top) + 98px))'
-              : 'max(68px, calc(env(safe-area-inset-top) + 56px))',
-          }}
+          className={`fixed left-1/2 z-30 -translate-x-1/2 max-w-[min(540px,92vw)] ${
+            mode === 'roam'
+              ? !isOnline
+                ? 'top-[158px] lg:top-[110px]'
+                : 'top-[118px] lg:top-[68px]'
+              : !isOnline
+                ? 'top-[110px]'
+                : 'top-[68px]'
+          }`}
         >
           <div
             role="status"

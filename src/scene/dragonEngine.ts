@@ -12,6 +12,7 @@ import {
   dampValue,
   degToRad,
   describeGltfLoadError,
+  detectModelForwardYawDeg,
   matchAnimationClipIndex,
   radToDeg,
   stepRoamState,
@@ -53,6 +54,7 @@ const DEFAULT_OPTIONS: ViewOptions = {
   worldPreset: 'daylight',
   scaleMultiplier: 1,
   roamSpeedMultiplier: 1,
+  modelFacingYawDeg: 0,
 };
 
 // Reusable scratch objects to prevent per-frame GC allocation
@@ -94,6 +96,7 @@ export class DragonEngine {
 
   private actorGroup: THREE.Group;
   private modelPivot: THREE.Group;
+  private modelFacingGroup: THREE.Group;
   private currentModelRoot: THREE.Object3D | null = null;
   private currentModelDispose: (() => void) | null = null;
 
@@ -111,6 +114,18 @@ export class DragonEngine {
   private selectedBoneIndex = -1;
   private flexActive = false;
   private flexElapsed = 0;
+
+  // Procedural wing/tail/neck animation cache for rigged dragons with static (0s) clips
+  private proceduralPhase = 0;
+  private staticPoseBaseQuats: Map<string, THREE.Quaternion> = new Map();
+  private staticPoseBasePositions: Map<string, THREE.Vector3> = new Map();
+  private proceduralBones: {
+    wingUpper: Array<{ bone: THREE.Bone; side: 1 | -1 }>;
+    wingFore: Array<{ bone: THREE.Bone; side: 1 | -1 }>;
+    wingDetachedHands: Array<{ bone: THREE.Bone; shoulder: THREE.Bone; side: 1 | -1 }>;
+    tail: THREE.Bone[];
+    neck: THREE.Bone[];
+  } = { wingUpper: [], wingFore: [], wingDetachedHands: [], tail: [], neck: [] };
 
   private mixer: THREE.AnimationMixer | null = null;
   private clips: THREE.AnimationClip[] = [];
@@ -228,6 +243,10 @@ export class DragonEngine {
     this.modelPivot.name = 'ModelPivot';
     this.actorGroup.add(this.modelPivot);
 
+    this.modelFacingGroup = new THREE.Group();
+    this.modelFacingGroup.name = 'ModelFacingGroup';
+    this.modelPivot.add(this.modelFacingGroup);
+
     // Inspection helper materials
     this.jointGeo = new THREE.SphereGeometry(0.052, 8, 8);
     this.jointMat = new THREE.MeshBasicMaterial({
@@ -334,7 +353,8 @@ export class DragonEngine {
     const now = performance.now();
 
     // Advance animation mixer
-    if (this.mixer && this.animState.isPlaying && this.activeAction) {
+    const isStaticClip = !this.activeAction || this.animState.duration < 0.05;
+    if (this.mixer && this.animState.isPlaying && this.activeAction && !isStaticClip) {
       this.mixer.update(dt * this.animState.speed);
       if (this.animState.duration > 0) {
         const t = this.activeAction.time % this.animState.duration;
@@ -344,6 +364,11 @@ export class DragonEngine {
         this.lastAnimEmit = now;
         this.callbacks.onAnimStateChange({ ...this.animState });
       }
+    }
+
+    // Bring rigged dragons with single-frame static (0.00s) clips to life procedurally
+    if (isStaticClip && (this.mode === 'roam' || this.animState.isPlaying)) {
+      this.applyProceduralDragonMotion(dt);
     }
 
     // Apply live bone rotation offsets and optional Flex Test oscillation
@@ -389,6 +414,95 @@ export class DragonEngine {
 
     this.renderFrame();
     this.scheduleNextTick();
+  }
+
+  private rotateBoneAroundWorldAxis(bone: THREE.Bone, worldAxis: THREE.Vector3, angle: number): void {
+    if (!bone.parent || Math.abs(angle) < 0.0001) return;
+    bone.parent.getWorldQuaternion(_quatB).invert();
+    _vecC.copy(worldAxis).applyQuaternion(_quatB).normalize();
+    _quatA.setFromAxisAngle(_vecC, angle);
+    bone.quaternion.premultiply(_quatA);
+  }
+
+  private applyProceduralDragonMotion(dt: number): void {
+    const { wingUpper, wingFore, wingDetachedHands, tail, neck } = this.proceduralBones;
+    if (
+      wingUpper.length === 0 &&
+      wingFore.length === 0 &&
+      wingDetachedHands.length === 0 &&
+      tail.length === 0 &&
+      neck.length === 0
+    ) {
+      return;
+    }
+
+    // Restore exact snapshot of the active pose first so transforms NEVER drift or accumulate
+    const baseMap = this.staticPoseBaseQuats.size > 0 ? this.staticPoseBaseQuats : this.boneRestQuats;
+    for (const bone of this.bones) {
+      const q = baseMap.get(bone.uuid);
+      if (q) bone.quaternion.copy(q);
+      const p = this.staticPoseBasePositions.get(bone.uuid);
+      if (p) bone.position.copy(p);
+    }
+
+    const activeName = this.clipInfos[this.animState.activeClipIndex]?.name ?? '';
+    const isFlyingState =
+      this.roamState.isAirborne ||
+      (this.mode === 'roam' && this.roamState.isMoving) ||
+      /fly|flap|glide|soar|air/i.test(activeName);
+
+    const speedBoost = Math.min(2.4, this.roamState.speed * 0.14);
+    const rate = isFlyingState ? 4.4 + speedBoost : 1.5;
+    this.proceduralPhase += dt * rate * Math.max(0.25, this.animState.speed);
+
+    this.actorGroup.updateMatrixWorld(true);
+    const worldForward = _vecA.set(0, 0, 1).applyQuaternion(this.actorGroup.quaternion).normalize().clone();
+    const worldUp = _vecB.set(0, 1, 0).applyQuaternion(this.actorGroup.quaternion).normalize().clone();
+    const worldRight = _vecC.set(1, 0, 0).applyQuaternion(this.actorGroup.quaternion).normalize().clone();
+
+    if (isFlyingState) {
+      const upperAngle = Math.sin(this.proceduralPhase) * 0.44;
+      const foreAngle = Math.sin(this.proceduralPhase - 0.55) * 0.12;
+
+      // Move detached IK wing_hand bones rigidly around their matching shoulder pivot first
+      for (const dh of wingDetachedHands) {
+        if (!dh.bone.parent) continue;
+        const pivotWorld = new THREE.Vector3();
+        dh.shoulder.getWorldPosition(pivotWorld);
+        const handWorld = new THREE.Vector3();
+        dh.bone.getWorldPosition(handWorld);
+        const worldDelta = new THREE.Quaternion().setFromAxisAngle(worldForward, dh.side * upperAngle);
+        handWorld.sub(pivotWorld).applyQuaternion(worldDelta).add(pivotWorld);
+        dh.bone.parent.worldToLocal(handWorld);
+        dh.bone.position.copy(handWorld);
+        this.rotateBoneAroundWorldAxis(dh.bone, worldForward, dh.side * upperAngle);
+      }
+
+      for (const w of wingUpper) {
+        this.rotateBoneAroundWorldAxis(w.bone, worldForward, w.side * upperAngle);
+      }
+      if (wingDetachedHands.length === 0) {
+        // Only apply secondary forearm whip when the wing hand is properly parented inside the chain
+        this.actorGroup.updateMatrixWorld(true);
+        for (const w of wingFore) {
+          this.rotateBoneAroundWorldAxis(w.bone, worldForward, w.side * foreAngle);
+        }
+      }
+    }
+
+    // Gentle progressive tail sway scaled by bone count so multi-segment tails stay natural
+    const tailAmp = tail.length > 0 ? (isFlyingState ? 0.24 : 0.16) / Math.max(3, tail.length) : 0;
+    for (let i = 0; i < tail.length; i++) {
+      const sway = Math.sin(this.proceduralPhase * 0.85 - i * 0.45) * tailAmp;
+      this.rotateBoneAroundWorldAxis(tail[i], worldUp, sway);
+    }
+
+    // Subtle neck breathing bob
+    const neckAmp = neck.length > 0 ? (isFlyingState ? 0.1 : 0.08) / Math.max(2, neck.length) : 0;
+    for (let i = 0; i < neck.length; i++) {
+      const bob = Math.sin(this.proceduralPhase - 0.3 - i * 0.25) * neckAmp;
+      this.rotateBoneAroundWorldAxis(neck[i], worldRight, bob);
+    }
   }
 
   private renderFrame(): void {
@@ -581,7 +695,7 @@ export class DragonEngine {
     this.materialBackups = [];
 
     if (this.currentModelRoot) {
-      this.modelPivot.remove(this.currentModelRoot);
+      this.modelFacingGroup.remove(this.currentModelRoot);
     }
     if (this.currentModelDispose) {
       this.currentModelDispose();
@@ -601,6 +715,18 @@ export class DragonEngine {
     this.currentModelRoot = null;
     this.bones = [];
     this.boneRestQuats.clear();
+    this.staticPoseBaseQuats.clear();
+    this.staticPoseBasePositions.clear();
+    this.proceduralBones = { wingUpper: [], wingFore: [], wingDetachedHands: [], tail: [], neck: [] };
+    this.proceduralPhase = 0;
+
+    // Reset transforms so the next model's rawBox is always measured in true unscaled units
+    this.modelPivot.scale.setScalar(1);
+    this.modelPivot.position.set(0, 0, 0);
+    this.modelFacingGroup.rotation.set(0, 0, 0);
+    this.actorGroup.position.set(0, 0, 0);
+    this.actorGroup.rotation.set(0, 0, 0);
+    this.actorGroup.updateMatrixWorld(true);
   }
 
   private inspectAndMountModel(
@@ -618,7 +744,8 @@ export class DragonEngine {
 
     this.currentModelRoot = modelRoot;
     this.currentModelDispose = meta.disposeFn ?? null;
-    this.modelPivot.add(modelRoot);
+    this.modelFacingGroup.rotation.set(0, 0, 0);
+    this.modelFacingGroup.add(modelRoot);
 
     // Collect geometry, skeleton, bone, and skin-weight stats
     const boneSet = new Set<THREE.Bone>();
@@ -725,12 +852,79 @@ export class DragonEngine {
     this.groundOffsetY = -rawBox.min.y;
 
     modelRoot.position.set(-rawCenter.x, this.groundOffsetY, -rawCenter.z);
+
+    // Auto-detect which way the dragon's head faces and align it with local forward (+Z)
+    modelRoot.updateMatrixWorld(true);
+    const boneCoords = bones.map((b) => {
+      b.getWorldPosition(_vecA);
+      return { name: b.name || '', x: _vecA.x, z: _vecA.z };
+    });
+    const autoFacingYawDeg = detectModelForwardYawDeg(boneCoords);
+    this.options.modelFacingYawDeg = autoFacingYawDeg;
+    this.modelFacingGroup.rotation.set(0, degToRad(autoFacingYawDeg), 0);
+
     this.applyModelScale();
 
     this.actorGroup.updateMatrixWorld(true);
     const fittedBox = new THREE.Box3().setFromObject(this.modelPivot);
     const fittedSize = fittedBox.getSize(new THREE.Vector3());
-    this.modelSpanRadius = Math.max(1.5, Math.hypot(fittedSize.x, fittedSize.z) * 0.5);
+    this.modelSpanRadius = Math.max(1.5, Math.max(fittedSize.x * 0.62, fittedSize.z * 0.55));
+    this.roamCameraDist = Math.max(9.5, this.modelSpanRadius * 3.15);
+
+    // Classify procedural wing/tail/neck bones (used automatically when clips are static 0s poses)
+    const wingUpper: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const wingFore: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const candidateHands: Array<{ bone: THREE.Bone; side: 1 | -1 }> = [];
+    const tail: THREE.Bone[] = [];
+    const neck: THREE.Bone[] = [];
+    for (const b of bones) {
+      const name = b.name || '';
+      if (/end|tip|finger|thumb|claw|membrane|web|pole|ik|target|ctrl/i.test(name)) continue;
+      if (/wing/i.test(name)) {
+        b.getWorldPosition(_vecA);
+        let side: 1 | -1;
+        if (/(\.l|[_-]l|wingl|arml|handl|shoulderl|elbowl|wristl|left)(?=[_0-9]|$)/i.test(name)) {
+          side = 1;
+        } else if (/(\.r|[_-]r|wingr|armr|handr|shoulderr|elbowr|wristr|right)(?=[_0-9]|$)/i.test(name)) {
+          side = -1;
+        } else {
+          side = _vecA.x >= 0 ? 1 : -1;
+        }
+        if (/upper|shoulder|humerus/i.test(name) || (/wing.*arm/i.test(name) && !/fore/i.test(name))) {
+          wingUpper.push({ bone: b, side });
+        } else if (/hand/i.test(name)) {
+          candidateHands.push({ bone: b, side });
+        } else if (/fore|elbow|wrist/i.test(name)) {
+          wingFore.push({ bone: b, side });
+        }
+      } else if (/^tail\d*|[_.-]tail\d*/i.test(name)) {
+        tail.push(b);
+      } else if (/^(neck|head)\d*|[_.-](neck|head)\d*/i.test(name)) {
+        neck.push(b);
+      }
+    }
+
+    // Detect detached IK wing_hand bones that are NOT descendants of their same-side wing_upperArm
+    const wingDetachedHands: Array<{ bone: THREE.Bone; shoulder: THREE.Bone; side: 1 | -1 }> = [];
+    for (const ch of candidateHands) {
+      const shoulder = wingUpper.find((u) => u.side === ch.side)?.bone;
+      if (!shoulder) continue;
+      let p: THREE.Object3D | null = ch.bone.parent;
+      let insideShoulder = false;
+      while (p) {
+        if (p === shoulder) {
+          insideShoulder = true;
+          break;
+        }
+        p = p.parent;
+      }
+      if (!insideShoulder) {
+        wingDetachedHands.push({ bone: ch.bone, shoulder, side: ch.side });
+      } else {
+        wingFore.push(ch);
+      }
+    }
+    this.proceduralBones = { wingUpper, wingFore, wingDetachedHands, tail, neck };
 
     // Setup SkeletonHelper & InstancedMesh joint markers when bones exist
     if (bones.length > 0) {
@@ -816,23 +1010,24 @@ export class DragonEngine {
         depth: Number(rawSize.z.toFixed(2)),
       },
       autoFitScale: this.autoFitScale,
+      autoFacingYawDeg,
       bones: boneInfos,
       clips: this.clipInfos,
       warning: meta.warning ?? null,
     };
 
-    // Reset actor position & frame nicely
+    // Reset actor position & frame nicely for whichever mode is active
     this.resetPosition();
     this.callbacks.onReportChange(this.report);
     if (bones.length > 0) {
-      this.selectedBoneIndex = Math.min(
-        bones.findIndex((b) => /head|neck|wing/i.test(b.name)) >= 0
-          ? bones.findIndex((b) => /head|neck|wing/i.test(b.name))
-          : 0,
-        bones.length - 1
-      );
+      const preferredIdx = bones.findIndex((b) => /head|neck|wing/i.test(b.name));
+      this.selectedBoneIndex = Math.min(preferredIdx >= 0 ? preferredIdx : 0, bones.length - 1);
     }
-    this.setCameraPreset('three-quarter', true);
+    if (this.mode === 'roam') {
+      this.snapRoamCamera();
+    } else {
+      this.setCameraPreset('three-quarter', true);
+    }
     this.renderFrame();
   }
 
@@ -890,7 +1085,33 @@ export class DragonEngine {
     );
     nextAction.clampWhenFinished = true;
 
-    if (this.activeAction && this.activeAction !== nextAction) {
+    const isStaticClip = clip.duration < 0.05;
+    if (isStaticClip) {
+      // Static 1-keyframe clips must switch immediately (crossFade freezes at weight 0!)
+      if (this.activeAction && this.activeAction !== nextAction) {
+        this.activeAction.stop();
+      }
+      this.mixer.stopAllAction();
+      // Reset to bind rest pose before sampling tracks so bones unkeyed in this clip stay clean
+      for (const bone of this.bones) {
+        const rest = this.boneRestQuats.get(bone.uuid);
+        if (rest) bone.quaternion.copy(rest);
+      }
+      nextAction.reset();
+      nextAction.enabled = true;
+      nextAction.setEffectiveTimeScale(1);
+      nextAction.setEffectiveWeight(1);
+      nextAction.play();
+      this.mixer.update(0);
+      this.staticPoseBaseQuats.clear();
+      this.staticPoseBasePositions.clear();
+      for (const bone of this.bones) {
+        this.staticPoseBaseQuats.set(bone.uuid, bone.quaternion.clone());
+        this.staticPoseBasePositions.set(bone.uuid, bone.position.clone());
+      }
+    } else if (this.activeAction && this.activeAction !== nextAction) {
+      this.staticPoseBaseQuats.clear();
+      this.staticPoseBasePositions.clear();
       nextAction.reset();
       nextAction.enabled = true;
       nextAction.setEffectiveTimeScale(1);
@@ -898,6 +1119,8 @@ export class DragonEngine {
       this.activeAction.crossFadeTo(nextAction, 0.25, false);
       nextAction.play();
     } else {
+      this.staticPoseBaseQuats.clear();
+      this.staticPoseBasePositions.clear();
       nextAction.reset().play();
     }
 
@@ -951,16 +1174,33 @@ export class DragonEngine {
     });
   }
 
+  private snapRoamCamera(): void {
+    this.roamCameraYaw = this.roamState.yaw + Math.PI;
+    this.roamCameraPitch = 0.24;
+    this.roamCameraDist = Math.max(9.5, this.modelSpanRadius * 3.15);
+    const targetLookY = this.roamState.y + Math.max(1.2, this.modelSpanRadius * 0.45);
+    const cosP = Math.cos(this.roamCameraPitch);
+    const sinP = Math.sin(this.roamCameraPitch);
+    const portraitBoost =
+      this.camera.aspect < 1 ? Math.min(2.05, 1.05 / Math.max(this.camera.aspect, 0.48)) : 1;
+    const effectiveDist = this.roamCameraDist * portraitBoost;
+    this.controls.target.set(this.roamState.x, targetLookY, this.roamState.z);
+    this.camera.position.set(
+      this.roamState.x + Math.sin(this.roamCameraYaw) * cosP * effectiveDist,
+      Math.max(0.85, targetLookY + sinP * effectiveDist),
+      this.roamState.z + Math.cos(this.roamCameraYaw) * cosP * effectiveDist
+    );
+    this.camera.lookAt(this.controls.target);
+  }
+
   public setMode(mode: AppMode): void {
     this.mode = mode;
     this.keys.clear();
     if (mode === 'roam') {
       this.camTransition = null;
       this.controls.enabled = false;
-      this.roamCameraYaw = this.roamState.yaw + Math.PI;
-      this.roamCameraDist = Math.max(8, this.modelSpanRadius * 3.1);
-      this.roamCameraPitch = 0.24;
       this.lastRoamAutoClip = -1;
+      this.snapRoamCamera();
     } else {
       this.controls.enabled = true;
       this.controls.target.set(
@@ -997,6 +1237,17 @@ export class DragonEngine {
     if (partial.wireframe !== undefined || partial.xray !== undefined) {
       this.applyMaterialMode();
     }
+    if (partial.modelFacingYawDeg !== undefined) {
+      this.modelFacingGroup.rotation.set(0, degToRad(partial.modelFacingYawDeg), 0);
+      this.actorGroup.updateMatrixWorld(true);
+      const fittedBox = new THREE.Box3().setFromObject(this.modelPivot);
+      const fittedSize = fittedBox.getSize(new THREE.Vector3());
+      this.modelSpanRadius = Math.max(1.5, Math.max(fittedSize.x * 0.62, fittedSize.z * 0.55));
+      this.roamCameraDist = Math.max(9.5, this.modelSpanRadius * 3.15);
+      if (this.jointMarkers && this.jointMarkers.visible) {
+        this.updateJointMarkers();
+      }
+    }
     if (partial.scaleMultiplier !== undefined && partial.scaleMultiplier !== prev.scaleMultiplier) {
       this.applyModelScale();
     }
@@ -1012,8 +1263,8 @@ export class DragonEngine {
     const cy = this.roamState.y;
     const cz = this.roamState.z;
     const lookY = cy + Math.max(0.95, this.modelSpanRadius * 0.36);
-    // Pull back on narrow portrait mobile screens so wide dragon wings never clip
-    const portraitBoost = this.camera.aspect < 1 ? Math.min(2.15, 1.08 / Math.max(this.camera.aspect, 0.42)) : 1;
+    // Pull back on narrow portrait mobile screens so wide dragon wings and tail never clip
+    const portraitBoost = this.camera.aspect < 1 ? Math.min(2.45, 1.2 / Math.max(this.camera.aspect, 0.42)) : 1;
     const dist =
       Math.max(4.6, this.modelSpanRadius * 1.92) *
       portraitBoost *
@@ -1082,6 +1333,8 @@ export class DragonEngine {
     });
     if (this.mode === 'inspect') {
       this.setCameraPreset('three-quarter', false);
+    } else {
+      this.snapRoamCamera();
     }
   }
 

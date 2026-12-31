@@ -1,4 +1,6 @@
 {
-  "default": null,
-  "models": []
+  "default": "black_dragon.glb",
+  "models": [
+    "black_dragon.glb"
+  ]
 }

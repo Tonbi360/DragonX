@@ -43,6 +43,7 @@ export interface RigReport {
   dimensions: { width: number; height: number; depth: number };
   rawDimensions: { width: number; height: number; depth: number };
   autoFitScale: number;
+  autoFacingYawDeg: number;
   bones: BoneInfo[];
   clips: ClipInfo[];
   warning: string | null;
@@ -73,6 +74,7 @@ export interface ViewOptions {
   worldPreset: WorldPreset;
   scaleMultiplier: number;
   roamSpeedMultiplier: number;
+  modelFacingYawDeg: number;
 }
 
 export interface RoamState {

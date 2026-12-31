@@ -314,6 +314,55 @@ export function stepRoamState(
   };
 }
 
+export interface NamedBonePosition {
+  name: string;
+  x: number;
+  z: number;
+}
+
+/**
+ * Estimates the cardinal Y rotation (0, 90, 180, or 270 degrees) needed so that
+ * a model whose head faces -Z, +X, or -X aligns with local forward (+Z).
+ * Returns 0 when head/tail bones cannot be reliably identified.
+ */
+export function detectModelForwardYawDeg(bones: NamedBonePosition[]): number {
+  const headPoints = bones.filter((b) => /(?:^|[_.\s-])(head|snout|jaw|beak|nose|skull)(?:$|[_.\s0-9-])/i.test(b.name));
+  const tailPoints = bones.filter((b) => /(?:^|[_.\s-])(tail|tail\d+|pelvis|rump|hips)(?:$|[_.\s0-9-])/i.test(b.name));
+
+  // Fallback: if no head bone matched, try neck
+  const frontPoints =
+    headPoints.length > 0
+      ? headPoints
+      : bones.filter((b) => /neck/i.test(b.name));
+  const backPoints =
+    tailPoints.length > 0
+      ? tailPoints
+      : bones.filter((b) => /spine1|spine_01|hip/i.test(b.name));
+
+  if (frontPoints.length === 0 || backPoints.length === 0) return 0;
+
+  // Prefer explicit tail bones over pelvis when both exist
+  const pureTail = backPoints.filter((b) => /tail/i.test(b.name));
+  const usedBack = pureTail.length > 0 ? pureTail : backPoints;
+
+  const avg = (pts: NamedBonePosition[]) => ({
+    x: pts.reduce((s, p) => s + p.x, 0) / pts.length,
+    z: pts.reduce((s, p) => s + p.z, 0) / pts.length,
+  });
+
+  const front = avg(frontPoints);
+  const back = avg(usedBack);
+  const dx = front.x - back.x;
+  const dz = front.z - back.z;
+  if (Math.hypot(dx, dz) < 0.05) return 0;
+
+  // Current forward angle in Three.js XZ where +Z is 0 rad and +X is +PI/2
+  const currentAngleDeg = radToDeg(Math.atan2(dx, dz));
+  // Rotation needed to bring currentAngleDeg -> 0 deg (+Z), snapped to 90 deg steps
+  const snapped = Math.round(-currentAngleDeg / 90) * 90;
+  return ((snapped % 360) + 360) % 360;
+}
+
 /**
  * Picks the best animation clip index from an uploaded model for a roam state.
  */
@@ -324,9 +373,9 @@ export function matchAnimationClipIndex(
   if (clips.length === 0) return -1;
 
   const patterns: Record<typeof intent, RegExp[]> = {
-    fly: [/fly/i, /flap/i, /glide/i, /soar/i, /air/i, /wing/i],
+    fly: [/fly/i, /flap/i, /glide/i, /soar/i, /air(?!threat)/i, /wing/i],
     move: [/walk/i, /run/i, /gallop/i, /move/i, /trot/i, /crawl/i, /stride/i],
-    idle: [/idle/i, /stand/i, /breath/i, /rest/i, /hover/i],
+    idle: [/idle/i, /passive/i, /stand/i, /breath/i, /rest/i, /hover/i],
   };
 
   for (const re of patterns[intent]) {
@@ -335,8 +384,14 @@ export function matchAnimationClipIndex(
   }
 
   if (intent === 'fly') {
-    const moveMatch = clips.find((c) => /walk|run|move/i.test(c.name));
+    const moveMatch = clips.find((c) => /walk|run|move|air/i.test(c.name));
     if (moveMatch) return moveMatch.index;
+  }
+
+  if (intent === 'move') {
+    // Winged dragons often only ship with flying clips (no walk clip)
+    const flyMatch = clips.find((c) => /fly|flap|glide|soar/i.test(c.name));
+    if (flyMatch) return flyMatch.index;
   }
 
   return -1;
